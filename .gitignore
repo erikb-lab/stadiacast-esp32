@@ -6,12 +6,15 @@ sdkconfig
 sdkconfig.old
 dependencies.lock
 
-# Private TLS keys — main/certs/fullchain.pem (the public chain) is kept;
-# privkey.pem is not.  To build from a fresh clone:
-#   cp /path/to/privkey.pem main/certs/
+# Private TLS keys are ignored by default.  The one exception is the
+# built-in stadiacast.lol key in main/certs/: it is already public (shipped
+# by upstream jkfran/stadiacast) and its certificate was revoked before
+# publication, so it is committed to keep fresh clones and CI buildable.
+# Never commit a key for a certificate you actually own.
 **/*privkey*.pem
 **/*.key
 **/*.key.pem
+!main/certs/privkey.pem
 
 # Host scratch and noise
 .tmp/

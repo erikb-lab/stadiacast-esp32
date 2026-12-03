@@ -226,9 +226,20 @@ Put the board in bootloader mode before running `./tools/flash.sh`: hold **`B`**
 
 ### Certificates
 
-`main/certs/fullchain.pem` (public GTS certificate chain) is committed. The
-matching private key `main/certs/privkey.pem` is git-ignored; copy it into
-`main/certs/privkey.pem` before building from source.
+`main/certs/fullchain.pem` (GTS certificate chain for `stadiacast.lol`, serial
+`F29F9310B110673219974071A33DB96D`) and its private key `main/certs/privkey.pem`
+are both committed, so a fresh clone and CI build without any secrets.
+
+This key is **public and protects nothing**: it is the *built-in credential* that
+[jkfran/stadiacast](https://github.com/jkfran/stadiacast) (MIT) ships in
+`src/stadiacast/data/identity.bin`, extracted unchanged. Upstream documents that
+the certificate was revoked at Google Trust Services (reason: key compromise)
+before the key was published. It still works for this firmware because the Stadia
+controller only checks that the chain leads to a GTS root, not the hostname,
+validity dates or revocation (see upstream `docs/protocol.md`).
+
+To use a certificate of your own instead, replace both files (or set the
+`STADIA_PRIVKEY_B64` repository secret for CI) and **never commit that key**.
 
 ## Attribution
 

@@ -36,15 +36,20 @@ jobs:
           ./tools/test_hotkeys.sh
           ./tools/test_protos.sh
 
-      - name: Restore TLS private key from repository secret
+      - name: Optionally override the built-in TLS key from a repository secret
         env:
           STADIA_PRIVKEY_B64: ${{ secrets.STADIA_PRIVKEY_B64 }}
         run: |
-          if [ -z "$STADIA_PRIVKEY_B64" ]; then
-            echo "::error::Missing repository secret STADIA_PRIVKEY_B64 (base64-encoded main/certs/privkey.pem)."
-            exit 1
+          # main/certs/privkey.pem (the public, revoked built-in key) is committed,
+          # so the secret is optional: set it only to build with your own
+          # certificate (replace main/certs/fullchain.pem to match as well).
+          if [ -n "$STADIA_PRIVKEY_B64" ]; then
+            printf '%s' "$STADIA_PRIVKEY_B64" | base64 -d > main/certs/privkey.pem
+            echo "Using TLS key from STADIA_PRIVKEY_B64 secret."
+          else
+            echo "Using committed built-in TLS key (main/certs/privkey.pem)."
           fi
-          printf '%s' "$STADIA_PRIVKEY_B64" | base64 -d > main/certs/privkey.pem
+          test -s main/certs/privkey.pem
 
       - name: Build all ESP32-S3 board variants (8MB OPI, 4MB+ Quad PSRAM, 4MB+ No-PSRAM)
         id: meta
