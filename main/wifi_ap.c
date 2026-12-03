@@ -17,10 +17,12 @@
 #define NVS_KEY_SSID    "wifi_ssid"
 #define NVS_KEY_PASS    "wifi_pass"
 #define NVS_KEY_TX_QDBM "wifi_tx"
+#define NVS_KEY_CHANNEL "wifi_chan"
 
 static char   s_ap_ssid[33] = WIFI_AP_DEFAULT_SSID;
 static char   s_ap_pass[64] = WIFI_AP_DEFAULT_PASS;
 static int8_t s_ap_tx_qdbm  = WIFI_AP_DEFAULT_TX_QDBM;
+static uint8_t s_ap_channel = WIFI_AP_DEFAULT_CHANNEL;
 static esp_netif_t *s_ap_netif = NULL;
 
 typedef struct {
@@ -89,7 +91,26 @@ static void load_ap_config_from_nvs(void) {
         s_ap_tx_qdbm = tx;
     }
 
+    uint8_t ch = WIFI_AP_DEFAULT_CHANNEL;
+    if (nvs_get_u8(h, NVS_KEY_CHANNEL, &ch) == ESP_OK && ch >= 1 && ch <= WIFI_AP_MAX_CHANNEL) {
+        s_ap_channel = ch;
+    }
+
     nvs_close(h);
+}
+
+uint8_t wifi_ap_get_channel(void) {
+    return s_ap_channel;
+}
+
+bool wifi_ap_save_channel(uint8_t channel) {
+    if (channel < 1 || channel > WIFI_AP_MAX_CHANNEL) return false;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_AP, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t err = nvs_set_u8(h, NVS_KEY_CHANNEL, channel);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err == ESP_OK;
 }
 
 void wifi_ap_get_config(char *ssid, size_t ssid_len, int8_t *tx_qdbm) {
@@ -162,7 +183,7 @@ void wifi_ap_init(void) {
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_AP_STAIPASSIGNED, &wifi_ap_event_handler, NULL, NULL));
 
     wifi_config_t ap_config = {0};
-    ap_config.ap.channel = 1;
+    ap_config.ap.channel = s_ap_channel;
     ap_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
     ap_config.ap.max_connection = 6;
     ap_config.ap.ssid_hidden = 0;
@@ -184,8 +205,8 @@ void wifi_ap_init(void) {
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(s_ap_tx_qdbm));
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_LOGI(TAG, "SoftAP up: SSID=%s, IP=192.168.4.1, HT20, +%d.%02ddBm, WPA2-PSK, no PMF",
-             s_ap_ssid, s_ap_tx_qdbm / 4, (s_ap_tx_qdbm % 4) * 25);
+    ESP_LOGI(TAG, "SoftAP up: SSID=%s, IP=192.168.4.1, ch %u HT20, +%d.%02ddBm, WPA2-PSK, no PMF",
+             s_ap_ssid, (unsigned)s_ap_channel, s_ap_tx_qdbm / 4, (s_ap_tx_qdbm % 4) * 25);
 }
 
 int wifi_ap_get_peer_rssi(uint32_t peer_ip4, uint32_t exclude_ip4) {

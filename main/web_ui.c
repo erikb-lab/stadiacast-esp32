@@ -188,6 +188,11 @@ static const char k_index_html[] =
 "<div class=card><h2>SoftAP Wi-Fi Credentials</h2>"
 "<div class=row><label>Dongle SSID</label><input id=apSsid type=text maxlength=32 placeholder='STADIA_ESP32'></div>"
 "<div class=row><label>Dongle Pass</label><input id=apPass type=password maxlength=63 placeholder='8-63 chars (blank to keep)'></div>"
+"<div class=row><label>Wi-Fi Channel</label><select id=selChan>"
+"<option value=1>1 (Default)</option><option value=2>2</option><option value=3>3</option><option value=4>4</option>"
+"<option value=5>5</option><option value=6>6</option><option value=7>7</option><option value=8>8</option>"
+"<option value=9>9</option><option value=10>10</option><option value=11>11</option></select></div>"
+"<small>Using several dongles? Give each its own channel (1, 6 or 11).</small>"
 "<div class=row><button class=sec onclick='saveAp()'>Save &amp; Reboot</button>"
 "<button class=warn onclick='resetAp()'>Reset to STADIA_ESP32</button></div>"
 "<div id=apMsg class=msg></div></div>"
@@ -227,6 +232,7 @@ static const char k_index_html[] =
 "document.getElementById('selPlayers').value=mp;"
 "document.getElementById('selGain').value=d.mic_gain_q8;document.getElementById('selDz').value=d.stick_dz;"
 "document.getElementById('selTx').value=d.wifi_tx_qdbm;document.getElementById('apSsid').value=d.ap_ssid;"
+"document.getElementById('selChan').value=d.ap_channel;"
 "const lk=(d.led_type??0)+':'+(d.led_gpio??21);const lp=document.getElementById('selLedPre');"
 "if([...lp.options].some(o=>o.value===lk)){lp.value=lk;document.getElementById('ledCust').style.display='none';}"
 "else{lp.value='custom';document.getElementById('ledCust').style.display='flex';}"
@@ -244,7 +250,7 @@ static const char k_index_html[] =
 "document.getElementById('selLedType').value=t;document.getElementById('inLedPin').value=g;postSet({led_type:t,led_gpio:g});}"
 "function saveCustomLed(){postSet({led_type:+document.getElementById('selLedType').value,led_gpio:parseInt(document.getElementById('inLedPin').value,10)});}"
 "function saveSta(){postSet({sta_ssid:document.getElementById('staSsid').value.trim(),sta_pass:document.getElementById('staPass').value,ota_url:document.getElementById('otaUrl').value.trim()},'staMsg');}"
-"function saveAp(){postSet({ap_ssid:document.getElementById('apSsid').value.trim(),ap_pass:document.getElementById('apPass').value},'apMsg');}"
+"function saveAp(){postSet({ap_ssid:document.getElementById('apSsid').value.trim(),ap_pass:document.getElementById('apPass').value,ap_channel:+document.getElementById('selChan').value},'apMsg');}"
 "function resetAp(){if(confirm('Reset SoftAP back to STADIA_ESP32 / stadiacast and reboot?'))postSet({ap_reset:true},'apMsg');}"
 "async function runStaOta(){if(!confirm('Reboot into Home Wi-Fi Auto-OTA mode now?'))return;"
 "try{const r=await fetch('/api/ota-sta',{method:'POST'});const d=await r.json();msg('staMsg',d.msg||'Starting...',!d.ok);}catch(e){msg('staMsg','Error',true);}}"
@@ -350,6 +356,7 @@ static esp_err_t get_api_status(httpd_req_t *req) {
     cJSON_AddNumberToObject(root, "stick_dz", (int)usb_gamepad_get_deadzone());
     cJSON_AddStringToObject(root, "ap_ssid", ap_ssid);
     cJSON_AddNumberToObject(root, "wifi_tx_qdbm", (int)tx_qdbm);
+    cJSON_AddNumberToObject(root, "ap_channel", (int)wifi_ap_get_channel());
     cJSON_AddStringToObject(root, "sta_ssid", sta_ssid);
     cJSON_AddStringToObject(root, "ota_url", ota_url);
     cJSON_AddStringToObject(root, "ota_msg", ota_msg);
@@ -453,6 +460,11 @@ static esp_err_t post_api_settings(httpd_req_t *req) {
         snprintf(s_plr_msg, sizeof(s_plr_msg), "Configuring %d-Player mode, rebooting...", it->valueint);
         msg = s_plr_msg;
     }
+    cJSON *chan = cJSON_GetObjectItem(j, "ap_channel");
+    if (chan && (!cJSON_IsNumber(chan) || chan->valueint < 1 || chan->valueint > WIFI_AP_MAX_CHANNEL)) {
+        cJSON_Delete(j);
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"msg\":\"Wi-Fi channel must be 1..11\"}");
+    }
     if ((it = cJSON_GetObjectItem(j, "ap_reset")) && cJSON_IsTrue(it)) {
         wifi_ap_save_credentials("", "");
         need_reboot = true;
@@ -466,6 +478,16 @@ static esp_err_t post_api_settings(httpd_req_t *req) {
         }
         need_reboot = true;
         msg = "SoftAP credentials saved, rebooting...";
+    }
+    if (chan && (uint8_t)chan->valueint != wifi_ap_get_channel()) {
+        if (!wifi_ap_save_channel((uint8_t)chan->valueint)) {
+            cJSON_Delete(j);
+            return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"msg\":\"Failed to save Wi-Fi channel\"}");
+        }
+        need_reboot = true;
+        static char s_chan_msg[64];
+        snprintf(s_chan_msg, sizeof(s_chan_msg), "SoftAP saved, moving to Wi-Fi channel %d, rebooting...", chan->valueint);
+        msg = s_chan_msg;
     }
     if (cJSON_GetObjectItem(j, "sta_ssid") || cJSON_GetObjectItem(j, "ota_url")) {
         cJSON *ss = cJSON_GetObjectItem(j, "sta_ssid");

@@ -5,9 +5,11 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "tinyusb.h"
@@ -145,6 +147,20 @@ static const char *s_xinput_string_desc[] = {
     "Stadia Wireless Adapter XInput",
     "STADIA-XIN-S3",
 };
+
+/* Per-chip USB serial (e.g. "STADIA-WIFI-S3-A1B2C3") so several dongles on one
+ * host get distinct Linux battery names, by-id links and SDL/Steam identities. */
+static char s_hid_serial[24];
+static char s_xin_serial[24];
+
+static void build_usb_serials(void) {
+    uint8_t mac[6] = {0};
+    if (esp_efuse_mac_get_default(mac) != ESP_OK) return; /* keep the fixed fallback */
+    snprintf(s_hid_serial, sizeof(s_hid_serial), "STADIA-WIFI-S3-%02X%02X%02X", mac[3], mac[4], mac[5]);
+    snprintf(s_xin_serial, sizeof(s_xin_serial), "STADIA-XIN-S3-%02X%02X%02X", mac[3], mac[4], mac[5]);
+    s_hid_string_desc[3]    = s_hid_serial;
+    s_xinput_string_desc[3] = s_xin_serial;
+}
 
 static const uint8_t s_xinput_config_desc[] = {
     TUD_CONFIG_DESCRIPTOR(1, USB_ITF_TOTAL, 0, XIN_DESC_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 250),
@@ -1083,6 +1099,7 @@ void usb_gamepad_init(usb_rumble_cb_t rumble_cb) {
         build_multi_config_descriptor(s_mode, s_max_players);
     }
 
+    build_usb_serials();
     usb_modes_extra_init(s_mode, rumble_cb);
     usb_audio_init();
 

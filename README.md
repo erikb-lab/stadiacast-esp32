@@ -28,7 +28,7 @@ exposes your Stadia Controller over USB-C as a **Stadia Wireless Adapter**
 - **Web Dashboard + Live Visualizer + Over-the-Air (OTA) Firmware Updates (`http://192.168.4.1`):**
   - Dual 3 MB OTA partitions with automatic rollback protection.
   - Built-in **Live Controller Visualizer** (real-time sticks, analog triggers, buttons, and rumble tester) plus **live controller Wi-Fi RSSI (dBm)** and DRAM/PSRAM usage telemetry via `/api/input` & `/api/status`.
-  - Configure USB mode, 1–4 player mode, mic mute/gain, stick deadzone, Wi-Fi TX power (`+8` to `+20 dBm`), custom SoftAP SSID/password, and upload firmware `.bin` files right from any browser — or save your Home Wi-Fi for 1-button GitHub/LAN Auto-OTA (**Assistant + Capture + B**).
+  - Configure USB mode, 1–4 player mode, mic mute/gain, stick deadzone, Wi-Fi TX power (`+8` to `+20 dBm`), custom SoftAP SSID/password/Wi-Fi channel (`1..11`), and upload firmware `.bin` files right from any browser — or save your Home Wi-Fi for 1-button GitHub/LAN Auto-OTA (**Assistant + Capture + B**).
 - **Low-Latency 125 Hz Wireless Polling (`v1.8.6`):**
   - Automatically sends `DisplayToController.focus_game` once the Game Session DTLS link connects, switching the Stadia Controller from the 20 Hz (`50 ms`) menu Display Link onto its native high-rate Game Session input stream (`0x66` `GamepadMessage_V2`) with full sparse-delta state merging and proper sequence ACKs.
   - **Measured over Linux `evdev` (5 s continuous sweep):** **8.00 ms median interval (125 Hz)**, `2–5 ms` min, `~100 Hz` sustained update rate, `~6 ms` jitter (vs `4.00 ms` / 250 Hz wired USB-C, and a **5× improvement** over 20 Hz Display Link / typical Stadia BLE).
@@ -209,6 +209,8 @@ You should see **`18d1:9400`** (**`Stadia Wireless Adapter`**) or **`1209:9401`*
 2. Provision your Wi-Fi Stadia Controller to the SoftAP **`STADIA_ESP32`** (password: **`stadiacast`**) if it is not already linked.
 3. Turn on the Stadia Controller. Within ~4–6 seconds it will connect and turn solid white (the XIAO orange LED turns solid).
 4. Plug a 3.5 mm headset into the controller and select **`Stadia Wireless Adapter`** as your OS audio output and/or input device.
+
+**Multiple dongles on one PC (more players):** each dongle reports its own USB serial (`STADIA-WIFI-S3-XXXXXX` / `STADIA-XIN-S3-XXXXXX`, from the chip's MAC), so Linux battery entries, `/dev/input/by-id` links and Steam/SDL identities stay distinct. Give each dongle its own SoftAP name and a non-overlapping Wi-Fi channel (**SoftAP → Wi-Fi Channel**: `1`, `6`, or `11`), and pair each controller while only its dongle is powered.
 
 ---
 
