@@ -81,6 +81,10 @@ static const uint8_t STUN_MAGIC_BYTES[4] = { 0x21, 0x12, 0xA4, 0x42 };
 #define WIRE_ID_RPC_GAME          0xFFFAu
 #define MIC_PAYLOAD_TYPE          111
 
+/* Buttons that stay on the Display Link (Message3) after focus_game is active:
+ * Assistant (bit 10), Capture (bit 11), and Stadia/Guide (bit 16). */
+#define DISPLAY_BUTTONS_MASK      ((1u << 10) | (1u << 11) | (1u << 16))
+
 #define RX_BUF_MAX                2048
 #define TX_BUF_MAX                2048
 #define TRANSPORT_STACK           20480
@@ -1058,7 +1062,15 @@ static void handle_disp_rpc_notification(stadia_player_t *P, const uint8_t *payl
     if (pb_decode(&is, gotham_display_ControllerToDisplay_fields, ctd)) {
         if (ctd->which_variant == gotham_display_ControllerToDisplay_message3_tag) {
             const gotham_display_Message3 *m = &ctd->variant.message3;
-            dispatch_input(P, m->f1, m->f2, m->f3, m->f4, m->f5, m->f6, m->f7);
+            if (P->focus_game_sent && P->last_set) {
+                /* Keep Game Session buttons/axes intact; only merge Display-link system buttons. */
+                uint32_t merged = (P->last_buttons & ~DISPLAY_BUTTONS_MASK) |
+                                  (m->f1 & DISPLAY_BUTTONS_MASK);
+                dispatch_input(P, merged, P->last_lx, P->last_ly, P->last_rx, P->last_ry,
+                               P->last_lt, P->last_rt);
+            } else {
+                dispatch_input(P, m->f1, m->f2, m->f3, m->f4, m->f5, m->f6, m->f7);
+            }
         } else if (ctd->which_variant == gotham_display_ControllerToDisplay_notification10_tag &&
                    ctd->variant.notification10.has_value) {
             handle_battery_float(P, ctd->variant.notification10.value, "notif10");
@@ -1362,7 +1374,10 @@ static void handle_0x66_input(dtls_link_t *L, const uint8_t *payload, size_t len
                                           ? (t_us > P->game_last_ts_us)
                                           : (!have_seq || entry_seq > P->game_last_rx_seq);
                             if (is_new) {
-                                if (g.has_buttons) cur_buttons = g.buttons;
+                                if (g.has_buttons) {
+                                    cur_buttons = (cur_buttons & DISPLAY_BUTTONS_MASK) |
+                                                  (g.buttons & ~DISPLAY_BUTTONS_MASK);
+                                }
                                 if (g.has_lx)      cur_lx      = g.lx;
                                 if (g.has_ly)      cur_ly      = g.ly;
                                 if (g.has_rx)      cur_rx      = g.rx;
