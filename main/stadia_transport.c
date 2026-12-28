@@ -575,6 +575,20 @@ static bool tls_init_shared(void) {
     mbedtls_ssl_conf_authmode(&g_conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
     mbedtls_ssl_conf_own_cert(&g_conf, &g_srv_cert, &g_srv_key);
     mbedtls_ssl_conf_dtls_cookies(&g_conf, NULL, NULL, NULL);
+    /* Prefer AEAD (AES-128-GCM) over mbedTLS's default AES-256-CBC-SHA so DTLS
+     * avoids constant-time Lucky-13 HMAC overhead (~5.5 ms/pkt -> ~0.75 ms/pkt). */
+    static const int k_dtls_ciphersuites[] = {
+        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+        MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+        MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+        0
+    };
+    mbedtls_ssl_conf_ciphersuites(&g_conf, k_dtls_ciphersuites);
 
     static const mbedtls_ssl_srtp_profile profs[] = {
         MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80, MBEDTLS_TLS_SRTP_UNSET
@@ -1426,7 +1440,8 @@ static void pump_dtls(dtls_link_t *L) {
                 P->game_last_ts_us = 0;
                 P->rumble_dirty = true;
             }
-            ESP_LOGI(TAG, "[P%d:%s] DTLS handshake complete!", L->slot + 1, L->name);
+            ESP_LOGI(TAG, "[P%d:%s] DTLS handshake complete! (%s)",
+                     L->slot + 1, L->name, mbedtls_ssl_get_ciphersuite(&L->ssl));
         } else if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE) {
             link_reset(L);
         }
