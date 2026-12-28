@@ -1,6 +1,7 @@
 /* Phase 1: Wi-Fi SoftAP (STADIA_ESP32 or custom NVS SSID) for the Stadia controller. */
 #include "wifi_ap.h"
 #include "ble_provision.h"
+#include "stadia_transport.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -40,13 +41,18 @@ static void wifi_ap_event_handler(void *arg, esp_event_base_t base, int32_t id, 
                  e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5]);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STADISCONNECTED) {
         wifi_event_ap_stadisconnected_t *e = data;
+        uint32_t disc_ip4 = 0;
         for (int i = 0; i < 8; i++) {
             if (s_sta_ips[i].used && memcmp(s_sta_ips[i].mac, e->mac, 6) == 0) {
+                disc_ip4 = s_sta_ips[i].ip4;
                 s_sta_ips[i].used = false;
             }
         }
         ESP_LOGI(TAG, "STA disconnected: MAC %02x:%02x:%02x:%02x:%02x:%02x",
                  e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5]);
+        if (disc_ip4 != 0) {
+            stadia_transport_on_sta_disconnected(disc_ip4);
+        }
     } else if (base == IP_EVENT && id == IP_EVENT_AP_STAIPASSIGNED) {
         ip_event_ap_staipassigned_t *e = data;
         int slot = -1;

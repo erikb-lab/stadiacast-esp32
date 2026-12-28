@@ -18,6 +18,7 @@ void stadia_transport_set_remote_slot(int slot, const char *ice_ufrag, const cha
                                       const char *cand_ip, uint16_t cand_port);
 void stadia_transport_set_rumble(uint16_t left_strong, uint16_t right_weak);
 void stadia_transport_set_rumble_slot(int slot, uint16_t left_strong, uint16_t right_weak);
+void stadia_transport_on_sta_disconnected(uint32_t ip4);
 
 bool stadia_transport_is_ready(void);
 bool stadia_transport_is_slot_ready(int slot);

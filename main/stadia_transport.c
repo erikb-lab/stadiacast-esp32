@@ -81,6 +81,10 @@ static const uint8_t STUN_MAGIC_BYTES[4] = { 0x21, 0x12, 0xA4, 0x42 };
 #define WIRE_ID_RPC_GAME          0xFFFAu
 #define MIC_PAYLOAD_TYPE          111
 
+/* Buttons that stay on the Display Link (Message3) after focus_game is active:
+ * Assistant (bit 10), Capture (bit 11), and Stadia/Guide (bit 16). */
+#define DISPLAY_BUTTONS_MASK      ((1u << 10) | (1u << 11) | (1u << 16))
+
 #define RX_BUF_MAX                2048
 #define TX_BUF_MAX                2048
 #define TRANSPORT_STACK           20480
@@ -130,12 +134,14 @@ typedef struct {
     dtls_link_t game;
 
     volatile bool remote_updated;
+    volatile bool disconnect_requested;
     char        pending_ufrag[64];
     char        pending_pwd[64];
     struct sockaddr_in pending_cand;
     bool        pending_cand_valid;
 
     bool        rpc_ready;
+    int64_t     last_rx_us;
     bool        start_game_sent;
     bool        focus_game_sent;
     int64_t     last_state_req_us;
@@ -150,6 +156,8 @@ typedef struct {
     uint64_t    game_tx_seq;
     uint64_t    game_last_rx_seq;
     uint64_t    game_last_ts_us;
+    uint8_t     game_ack_pending;
+    int64_t     game_last_ack_us;
     bool        game_use_rtp;
     uint8_t     game_rtp_pt;
     uint16_t    game_rtp_seq;
@@ -575,6 +583,20 @@ static bool tls_init_shared(void) {
     mbedtls_ssl_conf_authmode(&g_conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
     mbedtls_ssl_conf_own_cert(&g_conf, &g_srv_cert, &g_srv_key);
     mbedtls_ssl_conf_dtls_cookies(&g_conf, NULL, NULL, NULL);
+    /* Prefer AEAD (AES-128-GCM) over mbedTLS's default AES-256-CBC-SHA so DTLS
+     * avoids constant-time Lucky-13 HMAC overhead (~5.5 ms/pkt -> ~0.75 ms/pkt). */
+    static const int k_dtls_ciphersuites[] = {
+        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+        MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+        MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+        0
+    };
+    mbedtls_ssl_conf_ciphersuites(&g_conf, k_dtls_ciphersuites);
 
     static const mbedtls_ssl_srtp_profile profs[] = {
         MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80, MBEDTLS_TLS_SRTP_UNSET
@@ -841,6 +863,8 @@ static void handle_proxy_request_raw(stadia_player_t *P, uint32_t outer_ticket,
     P->game_tx_seq = 0;
     P->game_last_rx_seq = 0;
     P->game_last_ts_us = 0;
+    P->game_ack_pending = 0;
+    P->game_last_ack_us = 0;
     P->game_use_rtp = false;
     P->game_rtp_pt = 0;
     P->focus_game_sent = false;
@@ -1040,7 +1064,15 @@ static void handle_disp_rpc_notification(stadia_player_t *P, const uint8_t *payl
     if (pb_decode(&is, gotham_display_ControllerToDisplay_fields, ctd)) {
         if (ctd->which_variant == gotham_display_ControllerToDisplay_message3_tag) {
             const gotham_display_Message3 *m = &ctd->variant.message3;
-            dispatch_input(P, m->f1, m->f2, m->f3, m->f4, m->f5, m->f6, m->f7);
+            if (P->focus_game_sent && P->last_set) {
+                /* Keep Game Session buttons/axes intact; only merge Display-link system buttons. */
+                uint32_t merged = (P->last_buttons & ~DISPLAY_BUTTONS_MASK) |
+                                  (m->f1 & DISPLAY_BUTTONS_MASK);
+                dispatch_input(P, merged, P->last_lx, P->last_ly, P->last_rx, P->last_ry,
+                               P->last_lt, P->last_rt);
+            } else {
+                dispatch_input(P, m->f1, m->f2, m->f3, m->f4, m->f5, m->f6, m->f7);
+            }
         } else if (ctd->which_variant == gotham_display_ControllerToDisplay_notification10_tag &&
                    ctd->variant.notification10.has_value) {
             handle_battery_float(P, ctd->variant.notification10.value, "notif10");
@@ -1249,6 +1281,7 @@ static void handle_0x66_input(dtls_link_t *L, const uint8_t *payload, size_t len
     int32_t  cur_ry      = P->last_set ? P->last_ry : 0;
     uint32_t cur_lt      = P->last_set ? P->last_lt : 0;
     uint32_t cur_rt      = P->last_set ? P->last_rt : 0;
+    uint32_t slim_count  = 0;
     bool applied_any = false;
 
     /* First pass: grab sequence_number (2) and base_timestamp_us (3) before iterating messages (4) */
@@ -1303,6 +1336,7 @@ static void handle_0x66_input(dtls_link_t *L, const uint8_t *payload, size_t len
                 P->game_session_id[cpy] = '\0';
             } else if (fn == 4) {
                 /* InputMessageSlim: field 4 = relative_time_us, field 5 = gamepad_message_v2 */
+                slim_count++;
                 const uint8_t *gp = NULL;
                 size_t gp_len = 0;
                 uint32_t rel_us = 0;
@@ -1337,11 +1371,15 @@ static void handle_0x66_input(dtls_link_t *L, const uint8_t *payload, size_t len
                         if (g.id > 0) P->game_pad_id = g.id;
                         if (!g.is_reg) {
                             uint64_t t_us = base_ts_us + (uint64_t)rel_us;
+                            uint64_t entry_seq = seq_num + (uint64_t)(slim_count - 1u);
                             bool is_new = (base_ts_us > 0)
                                           ? (t_us > P->game_last_ts_us)
-                                          : (!have_seq || seq_num > P->game_last_rx_seq);
+                                          : (!have_seq || entry_seq > P->game_last_rx_seq);
                             if (is_new) {
-                                if (g.has_buttons) cur_buttons = g.buttons;
+                                if (g.has_buttons) {
+                                    cur_buttons = (cur_buttons & DISPLAY_BUTTONS_MASK) |
+                                                  (g.buttons & ~DISPLAY_BUTTONS_MASK);
+                                }
                                 if (g.has_lx)      cur_lx      = g.lx;
                                 if (g.has_ly)      cur_ly      = g.ly;
                                 if (g.has_rx)      cur_rx      = g.rx;
@@ -1363,8 +1401,9 @@ static void handle_0x66_input(dtls_link_t *L, const uint8_t *payload, size_t len
         }
     }
 
-    if (have_seq && seq_num > P->game_last_rx_seq) {
-        P->game_last_rx_seq = seq_num;
+    uint64_t highest_seq = (slim_count > 0) ? (seq_num + (uint64_t)slim_count - 1u) : seq_num;
+    if (have_seq && highest_seq > P->game_last_rx_seq) {
+        P->game_last_rx_seq = highest_seq;
     }
     if (max_ts_us > P->game_last_ts_us) {
         P->game_last_ts_us = max_ts_us;
@@ -1375,21 +1414,33 @@ static void handle_0x66_input(dtls_link_t *L, const uint8_t *payload, size_t len
     }
 
     if (have_seq) {
-        uint8_t ack[16];
-        size_t al = pbw_put_u64(ack, sizeof(ack), 4, seq_num);
-        if (was_rtp) {
-            uint8_t rtp[12 + 16];
-            uint16_t seq = ++P->game_rtp_seq;
-            uint32_t ts = (uint32_t)((esp_timer_get_time() / 1000LL) * 90LL);
-            rtp[0] = 0x80; rtp[1] = P->game_rtp_pt ? P->game_rtp_pt : 96;
-            rtp[2] = (uint8_t)(seq >> 8); rtp[3] = (uint8_t)(seq & 0xFF);
-            rtp[4] = (uint8_t)(ts >> 24); rtp[5] = (uint8_t)(ts >> 16);
-            rtp[6] = (uint8_t)(ts >> 8);  rtp[7] = (uint8_t)(ts & 0xFF);
-            rtp[8] = 0x53; rtp[9] = 0x54; rtp[10] = 0x41; rtp[11] = 0x44;
-            memcpy(rtp + 12, ack, al);
-            link_send_wire(L, WIRE_ID_RTP, rtp, 12 + al);
-        } else {
-            link_send_wire(L, WIRE_ID_RTP, ack, al);
+        /* InputMessageSeries.sequence_number is the base (oldest) seq; ACK the newest
+         * entry (base + count - 1) and pace ACKs (delayed_acks) to cut TX crypto & airtime. */
+        int64_t now_us = esp_timer_get_time();
+        P->game_ack_pending++;
+        bool send_ack = (P->game_ack_pending >= 4) ||
+                        (slim_count >= 5) ||
+                        (P->game_last_ack_us == 0) ||
+                        ((now_us - P->game_last_ack_us) >= 12000LL);
+        if (send_ack) {
+            P->game_ack_pending = 0;
+            P->game_last_ack_us = now_us;
+            uint8_t ack[16];
+            size_t al = pbw_put_u64(ack, sizeof(ack), 4, highest_seq);
+            if (was_rtp) {
+                uint8_t rtp[12 + 16];
+                uint16_t seq = ++P->game_rtp_seq;
+                uint32_t ts = (uint32_t)((now_us / 1000LL) * 90LL);
+                rtp[0] = 0x80; rtp[1] = P->game_rtp_pt ? P->game_rtp_pt : 96;
+                rtp[2] = (uint8_t)(seq >> 8); rtp[3] = (uint8_t)(seq & 0xFF);
+                rtp[4] = (uint8_t)(ts >> 24); rtp[5] = (uint8_t)(ts >> 16);
+                rtp[6] = (uint8_t)(ts >> 8);  rtp[7] = (uint8_t)(ts & 0xFF);
+                rtp[8] = 0x53; rtp[9] = 0x54; rtp[10] = 0x41; rtp[11] = 0x44;
+                memcpy(rtp + 12, ack, al);
+                link_send_wire(L, WIRE_ID_RTP, rtp, 12 + al);
+            } else {
+                link_send_wire(L, WIRE_ID_RTP, ack, al);
+            }
         }
     }
 }
@@ -1424,9 +1475,12 @@ static void pump_dtls(dtls_link_t *L) {
                 P->focus_game_sent = false;
                 P->game_last_rx_seq = 0;
                 P->game_last_ts_us = 0;
+                P->game_ack_pending = 0;
+                P->game_last_ack_us = 0;
                 P->rumble_dirty = true;
             }
-            ESP_LOGI(TAG, "[P%d:%s] DTLS handshake complete!", L->slot + 1, L->name);
+            ESP_LOGI(TAG, "[P%d:%s] DTLS handshake complete! (%s)",
+                     L->slot + 1, L->name, mbedtls_ssl_get_ciphersuite(&L->ssl));
         } else if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE) {
             link_reset(L);
         }
@@ -1467,12 +1521,53 @@ static void pump_dtls(dtls_link_t *L) {
     }
 }
 
+static void reset_player_session(stadia_player_t *P) {
+    link_reset(&P->disp);
+    link_reset(&P->game);
+    P->rpc_ready = false;
+    P->last_rx_us = 0;
+    P->game_ack_pending = 0;
+    P->game_last_ack_us = 0;
+    P->start_game_sent = false;
+    P->focus_game_sent = false;
+    P->last_set = false;
+    hotkey_gesture_clear(&P->hotkey);
+    P->combo_active = 0;
+    P->combo_start_us = 0;
+    P->battery_pct = -1;
+    P->batt_warn_15 = false;
+    P->batt_warn_5 = false;
+    P->headset_plugged = false;
+    if (P->slot == 0) {
+        usb_gamepad_set_headset(false);
+        g_audio_enabled = false;
+        g_ctrl_mic_on = false;
+        g_mic_idle_since_us = 0;
+    }
+    usb_gamepad_set_battery_slot(P->slot, -1);
+    usb_gamepad_reset_slot(P->slot);
+}
+
+void stadia_transport_on_sta_disconnected(uint32_t ip4) {
+    if (ip4 == 0) return;
+    for (int i = 0; i < STADIA_MAX_PLAYERS; i++) {
+        stadia_player_t *P = &g_players[i];
+        bool match = (P->disp.peer_seen && P->disp.peer.sin_addr.s_addr == ip4) ||
+                     (P->game.peer_seen && P->game.peer.sin_addr.s_addr == ip4);
+        if (match) {
+            P->disconnect_requested = true;
+        }
+    }
+}
+
 static void service_socket(dtls_link_t *L) {
+    stadia_player_t *P = &g_players[L->slot];
     for (int burst = 0; burst < 8; burst++) {
         struct sockaddr_in src;
         socklen_t slen = sizeof(src);
         int n = recvfrom(L->sock, g_udp_buf, sizeof(g_udp_buf), MSG_DONTWAIT, (struct sockaddr *)&src, &slen);
         if (n <= 0) return;
+        P->last_rx_us = esp_timer_get_time();
         if (n == 1 && g_udp_buf[0] == 0xFF) continue;
 
         if (!L->peer_seen || L->peer.sin_addr.s_addr != src.sin_addr.s_addr ||
@@ -1493,7 +1588,13 @@ static void service_socket(dtls_link_t *L) {
             }
             memcpy(L->rx_buf, g_udp_buf, (size_t)n);
             L->rx_len = (size_t)n;
+            bool was_handshaking = !L->handshake_done;
             pump_dtls(L);
+            if (was_handshaking) {
+                /* Yield briefly after heavy DTLS handshake crypto so IDLE0/TWDT never starves */
+                vTaskDelay(1);
+                return;
+            }
         } else if (b0 >= 128 && b0 <= 191 && !L->is_game && L->slot == 0 &&
                    usb_gamepad_get_max_players() == 1 && L->srtp.keys_ready) {
             uint8_t pt = g_udp_buf[1] & 0x7Fu;
@@ -1610,32 +1711,19 @@ static void stadia_transport_task(void *arg) {
                  slot + 1, (unsigned)P->disp.local_port, (unsigned)P->game.local_port);
     }
 
+    int64_t last_yield_us = esp_timer_get_time();
+
     for (;;) {
         for (int slot = 0; slot < max_p; slot++) {
             stadia_player_t *P = &g_players[slot];
+            if (P->disconnect_requested) {
+                P->disconnect_requested = false;
+                ESP_LOGI(TAG, "[P%d] Wi-Fi STA disconnected -> resetting session & USB inputs", slot + 1);
+                reset_player_session(P);
+            }
             if (P->remote_updated) {
                 P->remote_updated = false;
-                link_reset(&P->disp);
-                link_reset(&P->game);
-                P->rpc_ready = false;
-                P->start_game_sent = false;
-                P->focus_game_sent = false;
-                P->last_set = false;
-                hotkey_gesture_clear(&P->hotkey);
-                P->combo_active = 0;
-                P->combo_start_us = 0;
-                P->battery_pct = -1;
-                P->batt_warn_15 = false;
-                P->batt_warn_5 = false;
-                P->headset_plugged = false;
-                if (slot == 0) {
-                    usb_gamepad_set_headset(false);
-                    g_audio_enabled = false;
-                    g_ctrl_mic_on = false;
-                    g_mic_idle_since_us = 0;
-                }
-                usb_gamepad_set_battery_slot(slot, -1);
-                usb_gamepad_reset_slot(slot);
+                reset_player_session(P);
                 snprintf(P->disp.ctrl_ufrag, sizeof(P->disp.ctrl_ufrag), "%s", P->pending_ufrag);
                 snprintf(P->disp.ctrl_pwd,   sizeof(P->disp.ctrl_pwd),   "%s", P->pending_pwd);
                 if (P->pending_cand_valid) {
@@ -1665,12 +1753,27 @@ static void stadia_transport_task(void *arg) {
         }
 
         int64_t now = esp_timer_get_time();
+        if (r == 0) {
+            /* select() blocked and yielded CPU0 naturally */
+            last_yield_us = now;
+        } else if ((now - last_yield_us) >= 20000) {
+            /* Under continuous 125-250 Hz UDP traffic, select() never blocks;
+             * yield 1 tick periodically so IDLE0 feeds the task watchdog. */
+            vTaskDelay(1);
+            now = esp_timer_get_time();
+            last_yield_us = now;
+        }
+
         bool any_ready = false;
         bool any_low_batt = false;
         bool any_combo_held = false;
 
         for (int slot = 0; slot < max_p; slot++) {
             stadia_player_t *P = &g_players[slot];
+            if (P->rpc_ready && P->last_rx_us > 0 && (now - P->last_rx_us) >= 15000000LL) {
+                ESP_LOGW(TAG, "[P%d] Peer inactive for 15s -> resetting stale session", slot + 1);
+                reset_player_session(P);
+            }
             service_timers(&P->disp);
             service_timers(&P->game);
 
