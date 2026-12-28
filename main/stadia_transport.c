@@ -1545,7 +1545,13 @@ static void service_socket(dtls_link_t *L) {
             }
             memcpy(L->rx_buf, g_udp_buf, (size_t)n);
             L->rx_len = (size_t)n;
+            bool was_handshaking = !L->handshake_done;
             pump_dtls(L);
+            if (was_handshaking) {
+                /* Yield briefly after heavy DTLS handshake crypto so IDLE0/TWDT never starves */
+                vTaskDelay(1);
+                return;
+            }
         } else if (b0 >= 128 && b0 <= 191 && !L->is_game && L->slot == 0 &&
                    usb_gamepad_get_max_players() == 1 && L->srtp.keys_ready) {
             uint8_t pt = g_udp_buf[1] & 0x7Fu;
@@ -1662,6 +1668,8 @@ static void stadia_transport_task(void *arg) {
                  slot + 1, (unsigned)P->disp.local_port, (unsigned)P->game.local_port);
     }
 
+    int64_t last_yield_us = esp_timer_get_time();
+
     for (;;) {
         for (int slot = 0; slot < max_p; slot++) {
             stadia_player_t *P = &g_players[slot];
@@ -1717,6 +1725,17 @@ static void stadia_transport_task(void *arg) {
         }
 
         int64_t now = esp_timer_get_time();
+        if (r == 0) {
+            /* select() blocked and yielded CPU0 naturally */
+            last_yield_us = now;
+        } else if ((now - last_yield_us) >= 20000) {
+            /* Under continuous 125-250 Hz UDP traffic, select() never blocks;
+             * yield 1 tick periodically so IDLE0 feeds the task watchdog. */
+            vTaskDelay(1);
+            now = esp_timer_get_time();
+            last_yield_us = now;
+        }
+
         bool any_ready = false;
         bool any_low_batt = false;
         bool any_combo_held = false;
