@@ -134,12 +134,14 @@ typedef struct {
     dtls_link_t game;
 
     volatile bool remote_updated;
+    volatile bool disconnect_requested;
     char        pending_ufrag[64];
     char        pending_pwd[64];
     struct sockaddr_in pending_cand;
     bool        pending_cand_valid;
 
     bool        rpc_ready;
+    int64_t     last_rx_us;
     bool        start_game_sent;
     bool        focus_game_sent;
     int64_t     last_state_req_us;
@@ -1519,12 +1521,53 @@ static void pump_dtls(dtls_link_t *L) {
     }
 }
 
+static void reset_player_session(stadia_player_t *P) {
+    link_reset(&P->disp);
+    link_reset(&P->game);
+    P->rpc_ready = false;
+    P->last_rx_us = 0;
+    P->game_ack_pending = 0;
+    P->game_last_ack_us = 0;
+    P->start_game_sent = false;
+    P->focus_game_sent = false;
+    P->last_set = false;
+    hotkey_gesture_clear(&P->hotkey);
+    P->combo_active = 0;
+    P->combo_start_us = 0;
+    P->battery_pct = -1;
+    P->batt_warn_15 = false;
+    P->batt_warn_5 = false;
+    P->headset_plugged = false;
+    if (P->slot == 0) {
+        usb_gamepad_set_headset(false);
+        g_audio_enabled = false;
+        g_ctrl_mic_on = false;
+        g_mic_idle_since_us = 0;
+    }
+    usb_gamepad_set_battery_slot(P->slot, -1);
+    usb_gamepad_reset_slot(P->slot);
+}
+
+void stadia_transport_on_sta_disconnected(uint32_t ip4) {
+    if (ip4 == 0) return;
+    for (int i = 0; i < STADIA_MAX_PLAYERS; i++) {
+        stadia_player_t *P = &g_players[i];
+        bool match = (P->disp.peer_seen && P->disp.peer.sin_addr.s_addr == ip4) ||
+                     (P->game.peer_seen && P->game.peer.sin_addr.s_addr == ip4);
+        if (match) {
+            P->disconnect_requested = true;
+        }
+    }
+}
+
 static void service_socket(dtls_link_t *L) {
+    stadia_player_t *P = &g_players[L->slot];
     for (int burst = 0; burst < 8; burst++) {
         struct sockaddr_in src;
         socklen_t slen = sizeof(src);
         int n = recvfrom(L->sock, g_udp_buf, sizeof(g_udp_buf), MSG_DONTWAIT, (struct sockaddr *)&src, &slen);
         if (n <= 0) return;
+        P->last_rx_us = esp_timer_get_time();
         if (n == 1 && g_udp_buf[0] == 0xFF) continue;
 
         if (!L->peer_seen || L->peer.sin_addr.s_addr != src.sin_addr.s_addr ||
@@ -1673,29 +1716,14 @@ static void stadia_transport_task(void *arg) {
     for (;;) {
         for (int slot = 0; slot < max_p; slot++) {
             stadia_player_t *P = &g_players[slot];
+            if (P->disconnect_requested) {
+                P->disconnect_requested = false;
+                ESP_LOGI(TAG, "[P%d] Wi-Fi STA disconnected -> resetting session & USB inputs", slot + 1);
+                reset_player_session(P);
+            }
             if (P->remote_updated) {
                 P->remote_updated = false;
-                link_reset(&P->disp);
-                link_reset(&P->game);
-                P->rpc_ready = false;
-                P->start_game_sent = false;
-                P->focus_game_sent = false;
-                P->last_set = false;
-                hotkey_gesture_clear(&P->hotkey);
-                P->combo_active = 0;
-                P->combo_start_us = 0;
-                P->battery_pct = -1;
-                P->batt_warn_15 = false;
-                P->batt_warn_5 = false;
-                P->headset_plugged = false;
-                if (slot == 0) {
-                    usb_gamepad_set_headset(false);
-                    g_audio_enabled = false;
-                    g_ctrl_mic_on = false;
-                    g_mic_idle_since_us = 0;
-                }
-                usb_gamepad_set_battery_slot(slot, -1);
-                usb_gamepad_reset_slot(slot);
+                reset_player_session(P);
                 snprintf(P->disp.ctrl_ufrag, sizeof(P->disp.ctrl_ufrag), "%s", P->pending_ufrag);
                 snprintf(P->disp.ctrl_pwd,   sizeof(P->disp.ctrl_pwd),   "%s", P->pending_pwd);
                 if (P->pending_cand_valid) {
@@ -1742,6 +1770,10 @@ static void stadia_transport_task(void *arg) {
 
         for (int slot = 0; slot < max_p; slot++) {
             stadia_player_t *P = &g_players[slot];
+            if (P->rpc_ready && P->last_rx_us > 0 && (now - P->last_rx_us) >= 15000000LL) {
+                ESP_LOGW(TAG, "[P%d] Peer inactive for 15s -> resetting stale session", slot + 1);
+                reset_player_session(P);
+            }
             service_timers(&P->disp);
             service_timers(&P->game);
 
