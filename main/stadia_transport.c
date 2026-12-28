@@ -150,6 +150,8 @@ typedef struct {
     uint64_t    game_tx_seq;
     uint64_t    game_last_rx_seq;
     uint64_t    game_last_ts_us;
+    uint8_t     game_ack_pending;
+    int64_t     game_last_ack_us;
     bool        game_use_rtp;
     uint8_t     game_rtp_pt;
     uint16_t    game_rtp_seq;
@@ -855,6 +857,8 @@ static void handle_proxy_request_raw(stadia_player_t *P, uint32_t outer_ticket,
     P->game_tx_seq = 0;
     P->game_last_rx_seq = 0;
     P->game_last_ts_us = 0;
+    P->game_ack_pending = 0;
+    P->game_last_ack_us = 0;
     P->game_use_rtp = false;
     P->game_rtp_pt = 0;
     P->focus_game_sent = false;
@@ -1263,6 +1267,7 @@ static void handle_0x66_input(dtls_link_t *L, const uint8_t *payload, size_t len
     int32_t  cur_ry      = P->last_set ? P->last_ry : 0;
     uint32_t cur_lt      = P->last_set ? P->last_lt : 0;
     uint32_t cur_rt      = P->last_set ? P->last_rt : 0;
+    uint32_t slim_count  = 0;
     bool applied_any = false;
 
     /* First pass: grab sequence_number (2) and base_timestamp_us (3) before iterating messages (4) */
@@ -1317,6 +1322,7 @@ static void handle_0x66_input(dtls_link_t *L, const uint8_t *payload, size_t len
                 P->game_session_id[cpy] = '\0';
             } else if (fn == 4) {
                 /* InputMessageSlim: field 4 = relative_time_us, field 5 = gamepad_message_v2 */
+                slim_count++;
                 const uint8_t *gp = NULL;
                 size_t gp_len = 0;
                 uint32_t rel_us = 0;
@@ -1351,9 +1357,10 @@ static void handle_0x66_input(dtls_link_t *L, const uint8_t *payload, size_t len
                         if (g.id > 0) P->game_pad_id = g.id;
                         if (!g.is_reg) {
                             uint64_t t_us = base_ts_us + (uint64_t)rel_us;
+                            uint64_t entry_seq = seq_num + (uint64_t)(slim_count - 1u);
                             bool is_new = (base_ts_us > 0)
                                           ? (t_us > P->game_last_ts_us)
-                                          : (!have_seq || seq_num > P->game_last_rx_seq);
+                                          : (!have_seq || entry_seq > P->game_last_rx_seq);
                             if (is_new) {
                                 if (g.has_buttons) cur_buttons = g.buttons;
                                 if (g.has_lx)      cur_lx      = g.lx;
@@ -1377,8 +1384,9 @@ static void handle_0x66_input(dtls_link_t *L, const uint8_t *payload, size_t len
         }
     }
 
-    if (have_seq && seq_num > P->game_last_rx_seq) {
-        P->game_last_rx_seq = seq_num;
+    uint64_t highest_seq = (slim_count > 0) ? (seq_num + (uint64_t)slim_count - 1u) : seq_num;
+    if (have_seq && highest_seq > P->game_last_rx_seq) {
+        P->game_last_rx_seq = highest_seq;
     }
     if (max_ts_us > P->game_last_ts_us) {
         P->game_last_ts_us = max_ts_us;
@@ -1389,21 +1397,33 @@ static void handle_0x66_input(dtls_link_t *L, const uint8_t *payload, size_t len
     }
 
     if (have_seq) {
-        uint8_t ack[16];
-        size_t al = pbw_put_u64(ack, sizeof(ack), 4, seq_num);
-        if (was_rtp) {
-            uint8_t rtp[12 + 16];
-            uint16_t seq = ++P->game_rtp_seq;
-            uint32_t ts = (uint32_t)((esp_timer_get_time() / 1000LL) * 90LL);
-            rtp[0] = 0x80; rtp[1] = P->game_rtp_pt ? P->game_rtp_pt : 96;
-            rtp[2] = (uint8_t)(seq >> 8); rtp[3] = (uint8_t)(seq & 0xFF);
-            rtp[4] = (uint8_t)(ts >> 24); rtp[5] = (uint8_t)(ts >> 16);
-            rtp[6] = (uint8_t)(ts >> 8);  rtp[7] = (uint8_t)(ts & 0xFF);
-            rtp[8] = 0x53; rtp[9] = 0x54; rtp[10] = 0x41; rtp[11] = 0x44;
-            memcpy(rtp + 12, ack, al);
-            link_send_wire(L, WIRE_ID_RTP, rtp, 12 + al);
-        } else {
-            link_send_wire(L, WIRE_ID_RTP, ack, al);
+        /* InputMessageSeries.sequence_number is the base (oldest) seq; ACK the newest
+         * entry (base + count - 1) and pace ACKs (delayed_acks) to cut TX crypto & airtime. */
+        int64_t now_us = esp_timer_get_time();
+        P->game_ack_pending++;
+        bool send_ack = (P->game_ack_pending >= 4) ||
+                        (slim_count >= 5) ||
+                        (P->game_last_ack_us == 0) ||
+                        ((now_us - P->game_last_ack_us) >= 12000LL);
+        if (send_ack) {
+            P->game_ack_pending = 0;
+            P->game_last_ack_us = now_us;
+            uint8_t ack[16];
+            size_t al = pbw_put_u64(ack, sizeof(ack), 4, highest_seq);
+            if (was_rtp) {
+                uint8_t rtp[12 + 16];
+                uint16_t seq = ++P->game_rtp_seq;
+                uint32_t ts = (uint32_t)((now_us / 1000LL) * 90LL);
+                rtp[0] = 0x80; rtp[1] = P->game_rtp_pt ? P->game_rtp_pt : 96;
+                rtp[2] = (uint8_t)(seq >> 8); rtp[3] = (uint8_t)(seq & 0xFF);
+                rtp[4] = (uint8_t)(ts >> 24); rtp[5] = (uint8_t)(ts >> 16);
+                rtp[6] = (uint8_t)(ts >> 8);  rtp[7] = (uint8_t)(ts & 0xFF);
+                rtp[8] = 0x53; rtp[9] = 0x54; rtp[10] = 0x41; rtp[11] = 0x44;
+                memcpy(rtp + 12, ack, al);
+                link_send_wire(L, WIRE_ID_RTP, rtp, 12 + al);
+            } else {
+                link_send_wire(L, WIRE_ID_RTP, ack, al);
+            }
         }
     }
 }
@@ -1438,6 +1458,8 @@ static void pump_dtls(dtls_link_t *L) {
                 P->focus_game_sent = false;
                 P->game_last_rx_seq = 0;
                 P->game_last_ts_us = 0;
+                P->game_ack_pending = 0;
+                P->game_last_ack_us = 0;
                 P->rumble_dirty = true;
             }
             ESP_LOGI(TAG, "[P%d:%s] DTLS handshake complete! (%s)",
