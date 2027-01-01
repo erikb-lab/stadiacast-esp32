@@ -132,7 +132,7 @@ static const char k_index_html[] =
 "<option value=0>Stadia HID (18d1:9400 + Audio)</option>"
 "<option value=1>XInput / Xbox 360 (1209:9401 + Audio)</option>"
 "<option value=2>DualShock 4 v2 (054c:09cc + Audio)</option>"
-"<option value=3>Switch Pro (057e:2009, HID-only)</option>"
+"<option value=3>Switch Pro (057e:2009, no audio, 1-4P)</option>"
 "<option value=4>PS3 / DualShock 3 (054c:0268, HID-only)</option></select>"
 "<button onclick='saveMode()'>Switch &amp; Reboot</button></div>"
 "<div class=row><label>Players <span class='pill exp'>EXP</span></label><select id=selPlayers>"
@@ -159,7 +159,7 @@ static const char k_index_html[] =
 "<option value=0>GPIO Active-LOW</option><option value=1>GPIO Active-HIGH</option><option value=2>WS2812 RGB</option><option value=3>Disabled</option></select>"
 "<input id=inLedPin type=text maxlength=2 placeholder='GPIO 0..48' style='max-width:90px'>"
 "<button class=sec onclick='saveCustomLed()'>Apply LED</button></div>"
-"<small>Experimental 2–4 Player Co-Op dedicates all 4 hardware USB IN endpoints to independent XInput or Stadia HID gamepads on a single dongle (disables UAC1 USB audio while &gt;1 player is active).</small>"
+"<small>Experimental 2–4 Player Co-Op dedicates all 4 hardware USB IN endpoints to independent XInput, Stadia HID or Switch Pro gamepads on a single dongle (disables UAC1 USB audio while &gt;1 player is active). DualShock 4 and PS3 are 1-player only and fall back to XInput.</small>"
 "<div id=setMsg class=msg></div></div>"
 
 "<div class=card><h2>Auto-Provision Stadia Controller (BLE)</h2>"
@@ -436,6 +436,12 @@ static esp_err_t post_api_settings(httpd_req_t *req) {
             return send_json(req, "400 Bad Request", "{\"ok\":false,\"msg\":\"Invalid USB mode\"}");
         }
         usb_gamepad_mode_t m = (usb_gamepad_mode_t)it->valueint;
+        if (usb_gamepad_get_max_players() > 1 &&
+            (m == USB_GAMEPAD_MODE_DS4 || m == USB_GAMEPAD_MODE_PS3)) {
+            cJSON_Delete(j);
+            return send_json(req, "400 Bad Request",
+                             "{\"ok\":false,\"msg\":\"DualShock 4 and PS3 are 1-player only. Set Players to 1 first.\"}");
+        }
         usb_gamepad_save_mode(m);
         need_reboot = true;
         static char s_mode_msg[64];

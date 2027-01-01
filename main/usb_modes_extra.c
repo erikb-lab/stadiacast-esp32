@@ -376,19 +376,49 @@ static const uint8_t s_switch_config_desc[] = {
 _Static_assert(sizeof(s_switch_config_desc) == SW_DESC_TOTAL_LEN, "s_switch_config_desc size mismatch");
 
 #define SW_REPLY_Q_CAP 8u
-static uint8_t s_sw_q[SW_REPLY_Q_CAP][64];
-static uint8_t s_sw_q_head = 0;
-static uint8_t s_sw_q_tail = 0;
-static bool    s_sw_streaming = false;
-static uint8_t s_sw_timer = 0;
 
-static void sw_enqueue_reply(const uint8_t pkt[64]) {
-    uint8_t next = (uint8_t)((s_sw_q_head + 1u) % SW_REPLY_Q_CAP);
-    if (next == s_sw_q_tail) {
-        s_sw_q_tail = (uint8_t)((s_sw_q_tail + 1u) % SW_REPLY_Q_CAP);
+/* Everything the console can observe or change, one copy per player / HID instance. */
+typedef struct {
+    uint8_t q[SW_REPLY_Q_CAP][64];
+    uint8_t q_head;
+    uint8_t q_tail;
+    bool    streaming;
+    uint8_t timer;
+    uint8_t player_leds;
+    uint8_t mac[6];   /* the console tells controllers apart by MAC, so each must differ */
+} sw_slot_t;
+
+static sw_slot_t            s_sw[USB_MAX_PLAYERS];
+static usb_rumble_slot_cb_t s_sw_rumble_slot_cb = NULL;
+
+static uint8_t s_switch_multi_desc[TUD_CONFIG_DESC_LEN + USB_MAX_PLAYERS * TUD_HID_INOUT_DESC_LEN];
+
+static void sw_build_multi_desc(uint8_t players) {
+    uint16_t total = (uint16_t)(TUD_CONFIG_DESC_LEN + (uint16_t)players * TUD_HID_INOUT_DESC_LEN);
+    const uint8_t hdr[TUD_CONFIG_DESC_LEN] = {
+        TUD_CONFIG_DESCRIPTOR(1, players, 0, total, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 250)
+    };
+    uint8_t *p = s_switch_multi_desc;
+    memcpy(p, hdr, sizeof(hdr));
+    p += sizeof(hdr);
+    for (uint8_t i = 0; i < players; i++) {
+        /* Interface i = HID instance i = player i: 0x01/0x81, 0x02/0x82, ... */
+        const uint8_t itf[TUD_HID_INOUT_DESC_LEN] = {
+            TUD_HID_INOUT_DESCRIPTOR(i, 0, HID_ITF_PROTOCOL_NONE, sizeof(s_switch_report_desc),
+                                     (uint8_t)(0x01u + i), (uint8_t)(0x81u + i), 64, 8)
+        };
+        memcpy(p, itf, sizeof(itf));
+        p += sizeof(itf);
     }
-    memcpy(s_sw_q[s_sw_q_head], pkt, 64);
-    s_sw_q_head = next;
+}
+
+static void sw_enqueue_reply(sw_slot_t *sw, const uint8_t pkt[64]) {
+    uint8_t next = (uint8_t)((sw->q_head + 1u) % SW_REPLY_Q_CAP);
+    if (next == sw->q_tail) {
+        sw->q_tail = (uint8_t)((sw->q_tail + 1u) % SW_REPLY_Q_CAP);
+    }
+    memcpy(sw->q[sw->q_head], pkt, 64);
+    sw->q_head = next;
 }
 
 static uint16_t sw_axis_12bit(int32_t v) {
@@ -401,12 +431,12 @@ static uint16_t sw_axis_12bit(int32_t v) {
     return (uint16_t)scaled;
 }
 
-static void sw_fill_input_header(uint8_t pkt[64], const usb_canonical_input_t *in) {
+static void sw_fill_input_header(sw_slot_t *sw, uint8_t pkt[64], const usb_canonical_input_t *in) {
     /* Genuine Switch Pro timer ticks at 200 Hz (5 ms/tick); fallback to +3 if called faster */
     uint8_t hw_tick = (uint8_t)((esp_timer_get_time() / 5000LL) & 0xFF);
-    if (hw_tick == s_sw_timer) hw_tick = (uint8_t)(s_sw_timer + 1u);
-    s_sw_timer = hw_tick;
-    pkt[1] = s_sw_timer;
+    if (hw_tick == sw->timer) hw_tick = (uint8_t)(sw->timer + 1u);
+    sw->timer = hw_tick;
+    pkt[1] = sw->timer;
 
     /* High nibble: battery level (8=full, 6=med, 4=low, 2=critical), low nibble: 0x1 (USB/Pro) */
     uint8_t batt_n = (in->battery_pct >= 75u) ? 0x80u :
@@ -458,10 +488,10 @@ static void sw_fill_input_header(uint8_t pkt[64], const usb_canonical_input_t *i
     pkt[12] = 0x80; /* Vibrator input report ready */
 }
 
-static void sw_build_input_30(uint8_t pkt[64], const usb_canonical_input_t *in) {
+static void sw_build_input_30(sw_slot_t *sw, uint8_t pkt[64], const usb_canonical_input_t *in) {
     memset(pkt, 0, 64);
     pkt[0] = 0x30;
-    sw_fill_input_header(pkt, in);
+    sw_fill_input_header(sw, pkt, in);
     /* 3 stationary IMU samples (accel Z = +4096 = +1g, gyro = 0) at bytes 13..48 */
     for (int s = 0; s < 3; s++) {
         int off = 13 + s * 12;
@@ -485,7 +515,7 @@ static uint16_t sw_decode_hd_rumble_side(const uint8_t b[4]) {
     return (uint16_t)(amp * 257u);
 }
 
-static void sw_read_spi_flash(uint32_t addr, uint8_t len, uint8_t *dst) {
+static void sw_read_spi_flash(int slot, uint32_t addr, uint8_t len, uint8_t *dst) {
     /* Factory SPI image covering 0x6000..0x60AF; all other addresses (incl 0x8010 user cal) = 0xFF */
     static uint8_t s_spi_6000[0xB0];
     static bool    s_spi_inited = false;
@@ -539,6 +569,14 @@ static void sw_read_spi_flash(uint32_t addr, uint8_t len, uint8_t *dst) {
         } else {
             dst[i] = 0xFF;
         }
+        /* Players 2..4: own serial digit and grip color. Player 1 keeps the factory image. */
+        if (slot > 0) {
+            static const uint8_t k_grip[3][3] = {
+                { 0xE6, 0x00, 0x12 }, { 0x00, 0x8C, 0x45 }, { 0x14, 0x4F, 0xC8 },
+            };
+            if (a == 0x600Du) dst[i] = (uint8_t)('1' + slot);                 /* serial */
+            if (a >= 0x6056u && a <= 0x605Bu) dst[i] = k_grip[slot - 1][(a - 0x6056u) % 3u];
+        }
     }
 }
 
@@ -555,9 +593,10 @@ static uint8_t sw_mcu_crc8(const uint8_t *data, size_t len) {
     return crc;
 }
 
-static void sw_set_report(uint8_t report_id, const uint8_t *buf, uint16_t len,
+static void sw_set_report(int slot, uint8_t report_id, const uint8_t *buf, uint16_t len,
                           const usb_canonical_input_t *in, bool *out_kick_tx) {
     if (!buf || len == 0) return;
+    sw_slot_t *sw = &s_sw[slot];
     uint8_t rid = report_id;
     const uint8_t *p = buf;
     uint16_t plen = len;
@@ -574,39 +613,43 @@ static void sw_set_report(uint8_t report_id, const uint8_t *buf, uint16_t len,
         memset(rep, 0, sizeof(rep));
         if (sub == 0x01) {
             rep[0] = 0x81; rep[1] = 0x01; rep[2] = 0x00; rep[3] = 0x03; /* Pro Controller */
-            for (int i = 0; i < 6; i++) rep[4 + i] = s_mac[5 - i];
+            for (int i = 0; i < 6; i++) rep[4 + i] = sw->mac[5 - i];
             usb_log_push('T', rep[0], rep + 1, 10);
-            sw_enqueue_reply(rep);
+            sw_enqueue_reply(sw, rep);
             *out_kick_tx = true;
         } else if (sub == 0x02) {
             rep[0] = 0x81; rep[1] = 0x02;
             usb_log_push('T', rep[0], rep + 1, 4);
-            sw_enqueue_reply(rep);
+            sw_enqueue_reply(sw, rep);
             *out_kick_tx = true;
         } else if (sub == 0x03) {
             rep[0] = 0x81; rep[1] = 0x03;
             usb_log_push('T', rep[0], rep + 1, 4);
-            sw_enqueue_reply(rep);
+            sw_enqueue_reply(sw, rep);
             *out_kick_tx = true;
         } else if (sub == 0x04) {
-            s_sw_streaming = true;
+            sw->streaming = true;
             *out_kick_tx = true;
         } else if (sub == 0x05) {
-            s_sw_streaming = false;
+            sw->streaming = false;
         } else if (sub == 0x91 || sub == 0x92) {
             rep[0] = 0x81; rep[1] = sub;
             usb_log_push('T', rep[0], rep + 1, 4);
-            sw_enqueue_reply(rep);
+            sw_enqueue_reply(sw, rep);
             *out_kick_tx = true;
         }
         return;
     }
 
-    if ((rid == 0x10 || rid == 0x01) && plen >= 9 && s_rumble_cb) {
+    if ((rid == 0x10 || rid == 0x01) && plen >= 9) {
         /* p[0]=counter, p[1..4]=left HD rumble, p[5..8]=right HD rumble */
         uint16_t rl = sw_decode_hd_rumble_side(p + 1);
         uint16_t rr = sw_decode_hd_rumble_side(p + 5);
-        s_rumble_cb(rl, rr);
+        if (s_sw_rumble_slot_cb) {
+            s_sw_rumble_slot_cb(slot, rl, rr);
+        } else if (slot == 0 && s_rumble_cb) {
+            s_rumble_cb(rl, rr);
+        }
     }
 
     if (rid == 0x01 && plen >= 10) {
@@ -618,7 +661,7 @@ static void sw_set_report(uint8_t report_id, const uint8_t *buf, uint16_t len,
         uint8_t rep[64];
         memset(rep, 0, sizeof(rep));
         rep[0] = 0x21;
-        sw_fill_input_header(rep, in);
+        sw_fill_input_header(sw, rep, in);
         rep[14] = subcmd;
 
         switch (subcmd) {
@@ -633,14 +676,14 @@ static void sw_set_report(uint8_t report_id, const uint8_t *buf, uint16_t len,
             rep[15] = 0x03; rep[16] = 0x8B; /* FW 3.139 */
             rep[17] = 0x03;                 /* Pro Controller */
             rep[18] = 0x02;
-            memcpy(rep + 19, s_mac, 6);
+            memcpy(rep + 19, sw->mac, 6);
             rep[25] = 0x03;                 /* Same trailing bytes as a real Pro Controller over USB */
             rep[26] = 0x01;                 /* Use SPI colors */
             break;
         case 0x03: /* Set Input Report Mode */
             rep[13] = 0x80;
             if (args && arglen >= 1 && (args[0] == 0x30 || args[0] == 0x3F)) {
-                s_sw_streaming = true;
+                sw->streaming = true;
             }
             break;
         case 0x04: /* Trigger Buttons Elapsed Time */
@@ -655,7 +698,7 @@ static void sw_set_report(uint8_t report_id, const uint8_t *buf, uint16_t len,
                 if (rlen > 29u) rlen = 29u;
                 memcpy(rep + 15, args, 4);
                 rep[19] = rlen;
-                sw_read_spi_flash(addr, rlen, rep + 20);
+                sw_read_spi_flash(slot, addr, rlen, rep + 20);
             }
             break;
         case 0x21: { /* Set NFC/IR MCU configuration: MCU state report, as sent by a real Pro Controller */
@@ -670,13 +713,17 @@ static void sw_set_report(uint8_t report_id, const uint8_t *buf, uint16_t len,
             rep[15] = 0x28;
             rep[16] = 0x06;
             break;
+        case 0x30: /* Set Player LEDs */
+            if (args && arglen >= 1) sw->player_leds = args[0];
+            rep[13] = 0x80;
+            break;
         default:
-            /* 0x08, 0x22, 0x30 (Player LEDs), 0x38 (Home LED), 0x40 (IMU), 0x48 (Vib) */
+            /* 0x08, 0x22, 0x38 (Home LED), 0x40 (IMU), 0x48 (Vib) */
             rep[13] = 0x80;
             break;
         }
         usb_log_push('T', rep[0], rep + 13, 14);
-        sw_enqueue_reply(rep);
+        sw_enqueue_reply(sw, rep);
         *out_kick_tx = true;
     }
 }
@@ -851,10 +898,11 @@ void usb_modes_extra_init(usb_gamepad_mode_t mode, usb_rumble_cb_t rumble_cb) {
     (void)esp_efuse_mac_get_default(s_mac);
     s_ds4_counter = 0;
     s_ds4_sensor_ts = 0;
-    s_sw_q_head = 0;
-    s_sw_q_tail = 0;
-    s_sw_streaming = false;
-    s_sw_timer = 0;
+    memset(s_sw, 0, sizeof(s_sw));
+    for (int i = 0; i < USB_MAX_PLAYERS; i++) {
+        memcpy(s_sw[i].mac, s_mac, 6);
+        s_sw[i].mac[5] = (uint8_t)(s_mac[5] + i);
+    }
 
     if (mode == USB_GAMEPAD_MODE_DS4) {
         /* Match CUH-ZCT2x: Audio ITF 0..2 (SPK=1, MIC=2), HID ITF 3 */
@@ -866,7 +914,11 @@ void usb_modes_extra_init(usb_gamepad_mode_t mode, usb_rumble_cb_t rumble_cb) {
              (int)mode, s_mac[0], s_mac[1], s_mac[2], s_mac[3], s_mac[4], s_mac[5]);
 }
 
-bool usb_modes_extra_get_tusb_cfg(usb_gamepad_mode_t mode, tinyusb_config_t *out_cfg) {
+void usb_modes_extra_set_rumble_slot_cb(usb_rumble_slot_cb_t cb) {
+    s_sw_rumble_slot_cb = cb;
+}
+
+bool usb_modes_extra_get_tusb_cfg(usb_gamepad_mode_t mode, uint8_t players, tinyusb_config_t *out_cfg) {
     if (!out_cfg) return false;
     switch (mode) {
     case USB_GAMEPAD_MODE_DS4:
@@ -886,6 +938,10 @@ bool usb_modes_extra_get_tusb_cfg(usb_gamepad_mode_t mode, tinyusb_config_t *out
             .external_phy             = false,
             .configuration_descriptor = s_switch_config_desc,
         };
+        if (players > 1 && players <= USB_MAX_PLAYERS) {
+            sw_build_multi_desc(players);
+            out_cfg->configuration_descriptor = s_switch_multi_desc;
+        }
         return true;
     case USB_GAMEPAD_MODE_PS3:
         *out_cfg = (tinyusb_config_t){
@@ -911,6 +967,7 @@ const uint8_t *usb_modes_extra_get_report_desc(usb_gamepad_mode_t mode) {
 }
 
 uint16_t usb_modes_extra_get_report(usb_gamepad_mode_t mode,
+                                    int slot,
                                     uint8_t report_id,
                                     hid_report_type_t report_type,
                                     uint8_t *buffer,
@@ -925,7 +982,7 @@ uint16_t usb_modes_extra_get_report(usb_gamepad_mode_t mode,
     case USB_GAMEPAD_MODE_SWITCH_PRO:
         if (report_id == 0x30 && reqlen >= 63) {
             uint8_t pkt[64];
-            sw_build_input_30(pkt, in);
+            sw_build_input_30(&s_sw[slot], pkt, in);
             memcpy(buffer, pkt + 1, 63);
             return 63;
         }
@@ -936,6 +993,7 @@ uint16_t usb_modes_extra_get_report(usb_gamepad_mode_t mode,
 }
 
 void usb_modes_extra_set_report(usb_gamepad_mode_t mode,
+                                int slot,
                                 uint8_t report_id,
                                 hid_report_type_t report_type,
                                 const uint8_t *buffer,
@@ -949,7 +1007,7 @@ void usb_modes_extra_set_report(usb_gamepad_mode_t mode,
         break;
     case USB_GAMEPAD_MODE_SWITCH_PRO: {
         bool kick = false;
-        sw_set_report(report_id, buffer, bufsize, in, &kick);
+        sw_set_report(slot, report_id, buffer, bufsize, in, &kick);
         if (out_kick_tx) *out_kick_tx = kick;
         break;
     }
@@ -962,35 +1020,44 @@ void usb_modes_extra_set_report(usb_gamepad_mode_t mode,
 }
 
 bool usb_modes_extra_has_pending_tx(usb_gamepad_mode_t mode) {
-    return (mode == USB_GAMEPAD_MODE_SWITCH_PRO) && (s_sw_q_head != s_sw_q_tail);
+    if (mode != USB_GAMEPAD_MODE_SWITCH_PRO) return false;
+    for (int i = 0; i < USB_MAX_PLAYERS; i++) {
+        if (s_sw[i].q_head != s_sw[i].q_tail) return true;
+    }
+    return false;
 }
 
 int64_t usb_modes_extra_keepalive_us(usb_gamepad_mode_t mode) {
     if (mode == USB_GAMEPAD_MODE_SWITCH_PRO) {
-        return s_sw_streaming ? 16000 : 100000; /* ~60 Hz steady stream when active */
+        for (int i = 0; i < USB_MAX_PLAYERS; i++) {
+            if (s_sw[i].streaming) return 16000; /* ~60 Hz steady stream when active */
+        }
+        return 100000;
     }
     return 100000;
 }
 
 bool usb_modes_extra_flush_tx(usb_gamepad_mode_t mode,
+                              int slot,
                               const usb_canonical_input_t *in,
                               bool input_dirty,
                               bool *out_sent_input) {
     if (out_sent_input) *out_sent_input = false;
-    if (!tud_mounted() || !tud_hid_ready()) return false;
+    if (!tud_mounted() || !tud_hid_n_ready((uint8_t)slot)) return false;
 
     if (mode == USB_GAMEPAD_MODE_SWITCH_PRO) {
-        if (s_sw_q_head != s_sw_q_tail) {
+        sw_slot_t *sw = &s_sw[slot];
+        if (sw->q_head != sw->q_tail) {
             uint8_t pkt[64];
-            memcpy(pkt, s_sw_q[s_sw_q_tail], 64);
-            s_sw_q_tail = (uint8_t)((s_sw_q_tail + 1u) % SW_REPLY_Q_CAP);
-            tud_hid_report(pkt[0], pkt + 1, 63);
+            memcpy(pkt, sw->q[sw->q_tail], 64);
+            sw->q_tail = (uint8_t)((sw->q_tail + 1u) % SW_REPLY_Q_CAP);
+            tud_hid_n_report((uint8_t)slot, pkt[0], pkt + 1, 63);
             return true;
         }
-        if (s_sw_streaming && input_dirty) {
+        if (sw->streaming && input_dirty) {
             uint8_t pkt[64];
-            sw_build_input_30(pkt, in);
-            tud_hid_report(0x30, pkt + 1, 63);
+            sw_build_input_30(sw, pkt, in);
+            tud_hid_n_report((uint8_t)slot, 0x30, pkt + 1, 63);
             if (out_sent_input) *out_sent_input = true;
             return true;
         }
