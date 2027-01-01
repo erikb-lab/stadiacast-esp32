@@ -442,32 +442,33 @@ static void hid_flush_on_tusb_task(void *arg) {
     (void)arg;
 
     if (s_mode >= USB_GAMEPAD_MODE_DS4) {
-        usb_canonical_input_t canon;
-        bool should_send = false;
         portENTER_CRITICAL(&s_hid_mux);
         s_kick_pending = false;
-        canon = s_latest_canon[0];
-        canon.battery_pct = s_battery_pct[0];
-        canon.headset_plugged = s_headset_plugged;
-        if (s_dirty[0]) {
-            s_dirty[0] = false;
-            should_send = true;
-        }
         portEXIT_CRITICAL(&s_hid_mux);
 
-        bool sent_input = false;
-        if (usb_modes_extra_flush_tx(s_mode, &canon, should_send, &sent_input)) {
+        /* DS4 / PS3 are always 1 player; Switch Pro has one HID instance per player. */
+        for (int slot = 0; slot < (int)s_max_players; slot++) {
+            usb_canonical_input_t canon;
+            bool should_send = false;
+            portENTER_CRITICAL(&s_hid_mux);
+            canon = s_latest_canon[slot];
+            canon.battery_pct = s_battery_pct[slot];
+            canon.headset_plugged = s_headset_plugged;
+            if (s_dirty[slot]) {
+                s_dirty[slot] = false;
+                should_send = true;
+            }
+            portEXIT_CRITICAL(&s_hid_mux);
+
+            bool sent_input = false;
+            (void)usb_modes_extra_flush_tx(s_mode, slot, &canon, should_send, &sent_input);
             if (sent_input) {
-                s_last_tx_us[0] = esp_timer_get_time();
+                s_last_tx_us[slot] = esp_timer_get_time();
             } else if (should_send) {
                 portENTER_CRITICAL(&s_hid_mux);
-                s_dirty[0] = true;
+                s_dirty[slot] = true;
                 portEXIT_CRITICAL(&s_hid_mux);
             }
-        } else if (should_send) {
-            portENTER_CRITICAL(&s_hid_mux);
-            s_dirty[0] = true;
-            portEXIT_CRITICAL(&s_hid_mux);
         }
         return;
     }
@@ -555,13 +556,14 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
                                hid_report_type_t report_type,
                                uint8_t *buffer, uint16_t reqlen) {
     if (s_mode >= USB_GAMEPAD_MODE_DS4) {
+        int pslot = (instance < s_max_players) ? (int)instance : 0;
         usb_canonical_input_t canon;
         portENTER_CRITICAL(&s_hid_mux);
-        canon = s_latest_canon[0];
-        canon.battery_pct = s_battery_pct[0];
+        canon = s_latest_canon[pslot];
+        canon.battery_pct = s_battery_pct[pslot];
         canon.headset_plugged = s_headset_plugged;
         portEXIT_CRITICAL(&s_hid_mux);
-        return usb_modes_extra_get_report(s_mode, report_id, report_type, buffer, reqlen, &canon);
+        return usb_modes_extra_get_report(s_mode, pslot, report_id, report_type, buffer, reqlen, &canon);
     }
     (void)report_type;
 
@@ -598,14 +600,15 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
                            uint8_t const *buffer, uint16_t bufsize) {
     int slot = (instance < USB_MAX_PLAYERS) ? (int)instance : 0;
     if (s_mode >= USB_GAMEPAD_MODE_DS4) {
+        if (slot >= (int)s_max_players) return;
         usb_canonical_input_t canon;
         portENTER_CRITICAL(&s_hid_mux);
-        canon = s_latest_canon[0];
-        canon.battery_pct = s_battery_pct[0];
+        canon = s_latest_canon[slot];
+        canon.battery_pct = s_battery_pct[slot];
         canon.headset_plugged = s_headset_plugged;
         portEXIT_CRITICAL(&s_hid_mux);
         bool kick = false;
-        usb_modes_extra_set_report(s_mode, report_id, report_type, buffer, bufsize, &canon, &kick);
+        usb_modes_extra_set_report(s_mode, slot, report_id, report_type, buffer, bufsize, &canon, &kick);
         if (kick) {
             hid_flush_on_tusb_task(NULL);
         }
@@ -982,8 +985,8 @@ void usb_gamepad_set_battery_slot(int slot, int pct) {
                 s_kick_pending = true;
                 kick = true;
             }
-        } else if (slot == 0 && s_mode >= USB_GAMEPAD_MODE_DS4) {
-            s_dirty[0] = true;
+        } else if (slot < (int)s_max_players && s_mode >= USB_GAMEPAD_MODE_DS4) {
+            s_dirty[slot] = true;
             if (!s_kick_pending) {
                 s_kick_pending = true;
                 kick = true;
@@ -1071,19 +1074,21 @@ void usb_gamepad_init(usb_rumble_cb_t rumble_cb) {
         if (saved_dz <= 8192u) s_stick_deadzone = saved_dz;
     }
 
-    if (s_max_players > 1 && s_mode >= USB_GAMEPAD_MODE_DS4) {
-        ESP_LOGW(TAG, "Experimental Multi-Controller (%u players) uses XInput or Stadia HID; defaulting to XInput",
+    if (s_max_players > 1 &&
+        (s_mode == USB_GAMEPAD_MODE_DS4 || s_mode == USB_GAMEPAD_MODE_PS3)) {
+        ESP_LOGW(TAG, "Experimental Multi-Controller (%u players) uses XInput, Stadia HID or Switch Pro; defaulting to XInput",
                  (unsigned)s_max_players);
         s_mode = USB_GAMEPAD_MODE_XINPUT;
     }
 
     build_ms_os_20_descriptors(s_max_players);
     build_multi_hid_report_descriptor();
-    if (s_max_players > 1) {
+    if (s_max_players > 1 && s_mode <= USB_GAMEPAD_MODE_XINPUT) {
         build_multi_config_descriptor(s_mode, s_max_players);
     }
 
     usb_modes_extra_init(s_mode, rumble_cb);
+    usb_modes_extra_set_rumble_slot_cb(s_rumble_slot_cb);
     usb_audio_init();
 
     tinyusb_config_t tusb_cfg;
@@ -1095,7 +1100,7 @@ void usb_gamepad_init(usb_rumble_cb_t rumble_cb) {
             .external_phy             = false,
             .configuration_descriptor = (s_max_players > 1) ? s_multi_config_desc : s_xinput_config_desc,
         };
-    } else if (s_max_players == 1 && s_mode >= USB_GAMEPAD_MODE_DS4 && usb_modes_extra_get_tusb_cfg(s_mode, &tusb_cfg)) {
+    } else if (s_mode >= USB_GAMEPAD_MODE_DS4 && usb_modes_extra_get_tusb_cfg(s_mode, s_max_players, &tusb_cfg)) {
         /* Configured by usb_modes_extra */
     } else {
         s_mode = USB_GAMEPAD_MODE_STADIA_HID;

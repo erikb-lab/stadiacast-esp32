@@ -21,10 +21,14 @@ typedef struct {
 } usb_canonical_input_t;
 
 void usb_modes_extra_init(usb_gamepad_mode_t mode, usb_rumble_cb_t rumble_cb);
-bool usb_modes_extra_get_tusb_cfg(usb_gamepad_mode_t mode, tinyusb_config_t *out_cfg);
+/* Per-player rumble routing (used by multi-player Switch Pro). */
+void usb_modes_extra_set_rumble_slot_cb(usb_rumble_slot_cb_t cb);
+/* `players` > 1 only changes the Switch Pro descriptor (one HID interface per player). */
+bool usb_modes_extra_get_tusb_cfg(usb_gamepad_mode_t mode, uint8_t players, tinyusb_config_t *out_cfg);
 const uint8_t *usb_modes_extra_get_report_desc(usb_gamepad_mode_t mode);
 
 uint16_t usb_modes_extra_get_report(usb_gamepad_mode_t mode,
+                                    int slot,
                                     uint8_t report_id,
                                     hid_report_type_t report_type,
                                     uint8_t *buffer,
@@ -32,6 +36,7 @@ uint16_t usb_modes_extra_get_report(usb_gamepad_mode_t mode,
                                     const usb_canonical_input_t *in);
 
 void usb_modes_extra_set_report(usb_gamepad_mode_t mode,
+                                int slot,
                                 uint8_t report_id,
                                 hid_report_type_t report_type,
                                 const uint8_t *buffer,
@@ -42,6 +47,7 @@ void usb_modes_extra_set_report(usb_gamepad_mode_t mode,
 /* Called on Core-1 TinyUSB task. Returns true if a report was transmitted,
  * false if endpoint was busy (caller should keep dirty bit) or nothing to send. */
 bool usb_modes_extra_flush_tx(usb_gamepad_mode_t mode,
+                              int slot,
                               const usb_canonical_input_t *in,
                               bool input_dirty,
                               bool *out_sent_input);
